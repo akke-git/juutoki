@@ -40,7 +40,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             yield None
 
         async def extract(*args):
-            return "정상 본문"
+            return long_body("정상 본문")
 
         async def wait_for(awaitable, timeout):
             awaitable.close()
@@ -75,6 +75,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         service.collection_lock = asyncio.Lock()
         service.preview_lock = asyncio.Lock()
         service.discovery_lock = asyncio.Lock()
+        service.verify_lock = asyncio.Lock()
+        service._reset_verify_state()
         service.initialize()
         title, chapters, _ = scraper.parse_list(FIXTURE, "https://example.com/novel/10", scraper.DEFAULTS)
         service.snapshots["test"] = {"title": title, "url": "https://example.com/novel/10", "selectors": scraper.DEFAULTS,
@@ -82,6 +84,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=service.app), base_url="http://testserver")
 
     async def asyncTearDown(self):
+        await service.close_verification_browser()
         for task in list(service.tasks.values()):
             task.cancel()
         await asyncio.gather(*list(service.tasks.values()), return_exceptions=True)
@@ -137,10 +140,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         async def partial(page, chapter, selector):
             if chapter["number"] == 2:
                 raise ValueError("본문을 표시하지 못했습니다")
-            return "첫 문단\n\n둘째 문단"
+            return long_body("첫 문단\n\n둘째 문단")
 
         async def success(page, chapter, selector):
-            return "재시도한 둘째 회차 본문"
+            return long_body("재시도한 둘째 회차 본문")
 
         payload = {"snapshot_id": "test", "start": 1, "end": 2, "delay": 1}
         with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", partial):
@@ -171,7 +174,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("재시도한 둘째 회차 본문", txt.text)
         chapters = (await self.client.get(f"/api/books/{books[0]['id']}/chapters")).json()
         detail = (await self.client.get(f"/api/chapters/{chapters[0]['id']}")).json()
-        self.assertEqual(detail["body"], "첫 문단\n\n둘째 문단")
+        self.assertEqual(detail["body"], long_body("첫 문단\n\n둘째 문단"))
 
     async def test_preview_does_not_save_and_ranges_validate(self):
         @asynccontextmanager
@@ -239,7 +242,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             requests.append((session, chapter["number"]))
             if chapter["number"] == 2 and session == 1:
                 raise scraper.SiteAccessError("HTTP 403", status_code=403)
-            return f"{chapter['number']}화 본문"
+            return long_body(f"{chapter['number']}화 본문")
 
         with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", extract), patch.object(service, "SESSION_RESTART_DELAY", 0.01, create=True):
             res = await self.client.post("/api/jobs", json={"snapshot_id": "test", "delay": 1, "skip_existing": False})
@@ -251,7 +254,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed, [1, 2])
         self.assertEqual(job["recovery_count"], 1)
         self.assertEqual(job["export_count"], 2)
-        self.assertEqual(find_bodies(), ["1화 본문", "2화 본문"])
+        self.assertEqual(find_bodies(), [long_body("1화 본문"), long_body("2화 본문")])
 
     async def test_same_chapter_still_forbidden_in_new_session_stops(self):
         sessions = []
@@ -317,7 +320,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             if number not in seen:
                 seen.add(number)
                 raise scraper.SiteAccessError("HTTP 403", status_code=403)
-            return f"{number}화 본문"
+            return long_body(f"{number}화 본문")
 
         with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", extract), patch.object(service, "SESSION_RESTART_DELAY", 0.01):
             res = await self.client.post("/api/jobs", json={"snapshot_id": "test", "delay": 1})
@@ -326,9 +329,9 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["recovery_count"], 2)
         self.assertEqual([e["number"] for e in job["recovery_log"]], [1, 2])
-        self.assertEqual(find_bodies(), ["1화 본문", "2화 본문"])
+        self.assertEqual(find_bodies(), [long_body("1화 본문"), long_body("2화 본문")])
 
-    async def test_verification_error_gets_one_new_session_then_stops_if_repeated(self):
+    async def test_verification_error_stops_immediately_without_session_restart(self):
         sessions = []
 
         @asynccontextmanager
@@ -337,15 +340,45 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             yield sessions[-1]
 
         async def extract(*args):
-            raise scraper.SiteAccessError("보안 인증 필요", status_code=403, requires_verification=True)
+            raise scraper.SiteAccessError("사이트 안내(봇 체크/인증): 계속 읽으려면 아래 퍼즐을 풀어주세요.", requires_verification=True)
 
         with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", extract):
             res = await self.client.post("/api/jobs", json={"snapshot_id": "test", "delay": 1})
             await self.finish()
         job = service.get_job(res.json()["id"])
         self.assertEqual(job["status"], "failed")
-        self.assertEqual(len(sessions), 2)
-        self.assertEqual(job.get("recovery_count", 0), 1)
+        self.assertEqual([i["status"] for i in job["items"]], ["failed", "interrupted"])
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(job.get("recovery_count", 0), 0)
+        self.assertEqual(find_bodies(), [])
+
+    async def test_short_body_at_or_under_100_chars_stops_immediately_without_saving(self):
+        sessions = []
+
+        @asynccontextmanager
+        async def reader():
+            sessions.append(object())
+            yield sessions[-1]
+
+        async def extract(session, chapter, selector):
+            if chapter["number"] == 1:
+                return long_body("1화 정상 본문")
+            return "계속 읽으려면 아래 퍼즐을 풀어주세요."
+
+        service.snapshots["test"]["chapters"].append(
+            {"number": 3, "title": "셋째", "url": "https://example.com/novel/10/third"}
+        )
+        with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", extract):
+            res = await self.client.post("/api/jobs", json={"snapshot_id": "test", "delay": 1})
+            await self.finish()
+        job = service.get_job(res.json()["id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual([i["status"] for i in job["items"]], ["saved", "failed", "interrupted"])
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(job.get("recovery_count", 0), 0)
+        self.assertIn("100자 이하", job["items"][1]["error"])
+        self.assertEqual(find_bodies(), [long_body("1화 정상 본문")])
+        self.assertEqual(job["export_count"], 1)
 
     async def test_network_error_can_recover_in_new_session(self):
         sessions = []
@@ -358,7 +391,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         async def extract(session, chapter, selector):
             if session == 1:
                 raise ConnectionError("연결이 끊겼습니다")
-            return f"{chapter['number']}화 정상 본문"
+            return long_body(f"{chapter['number']}화 정상 본문")
 
         with patch.object(scraper, "reader", reader), patch.object(scraper, "extract", extract):
             res = await self.client.post("/api/jobs", json={"snapshot_id": "test", "delay": 1})
@@ -366,7 +399,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         job = service.get_job(res.json()["id"])
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["recovery_count"], 1)
-        self.assertEqual(find_bodies(), ["1화 정상 본문", "2화 정상 본문"])
+        self.assertEqual(find_bodies(), [long_body("1화 정상 본문"), long_body("2화 정상 본문")])
 
     async def test_restart_during_wait_requires_manual_resume(self):
         service.save_job({"id": "waiting", "status": "waiting", "resume_at": "2099-01-01T00:00:00+00:00",
@@ -377,6 +410,119 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("resume_at", job)
         self.assertEqual([i["status"] for i in job["items"]], ["saved", "interrupted", "interrupted"])
         self.assertFalse(service.tasks)
+
+    async def test_delete_chapter_book_and_all_books(self):
+        book1 = {"id": "book-1", "url": "https://example.com/novel/1", "title": "첫 작품"}
+        book2 = {"id": "book-2", "url": "https://example.com/novel/2", "title": "둘째 작품"}
+        service.save_chapter(book1, {"number": 1, "title": "1화", "url": "https://example.com/novel/1/1"}, "가나다")
+        service.save_chapter(book1, {"number": 2, "title": "2화", "url": "https://example.com/novel/1/2"}, "라마바사")
+        service.save_chapter(book2, {"number": 1, "title": "1화", "url": "https://example.com/novel/2/1"}, "아자차")
+
+        chapters = (await self.client.get("/api/books/book-1/chapters")).json()
+        self.assertEqual(len(chapters), 2)
+
+        # Delete one chapter from book-1
+        res = await self.client.delete(f"/api/chapters/{chapters[0]['id']}")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["remaining"], 1)
+        self.assertEqual(res.json()["remaining_chars"], 4)
+        self.assertFalse(res.json()["book_deleted"])
+        self.assertEqual(len((await self.client.get("/api/books/book-1/chapters")).json()), 1)
+
+        # Deleting the last remaining chapter removes the empty book row too
+        res = await self.client.delete(f"/api/chapters/{chapters[1]['id']}")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["remaining"], 0)
+        self.assertTrue(res.json()["book_deleted"])
+        books = (await self.client.get("/api/books")).json()
+        self.assertEqual([b["id"] for b in books], ["book-2"])
+
+        # Nonexistent chapter/book returns 404
+        self.assertEqual((await self.client.delete(f"/api/chapters/{chapters[1]['id']}")).status_code, 404)
+        self.assertEqual((await self.client.delete("/api/books/book-1")).status_code, 404)
+
+        # Delete a single book with all its chapters
+        service.save_chapter(book1, {"number": 1, "title": "1화", "url": "https://example.com/novel/1/1"}, "복구")
+        res = await self.client.delete("/api/books/book-2")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["deleted_chapters"], 1)
+        self.assertEqual([b["id"] for b in (await self.client.get("/api/books")).json()], ["book-1"])
+
+        # Delete all books
+        service.save_chapter(book2, {"number": 1, "title": "1화", "url": "https://example.com/novel/2/1"}, "아자차")
+        res = await self.client.delete("/api/books")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["deleted_books"], 2)
+        self.assertEqual(res.json()["deleted_chapters"], 2)
+        self.assertEqual((await self.client.get("/api/books")).json(), [])
+
+    async def test_delete_blocked_during_active_collection_and_cross_origin(self):
+        book = {"id": "book-1", "url": "https://example.com/novel/1", "title": "첫 작품"}
+        service.save_chapter(book, {"number": 1, "title": "1화", "url": "https://example.com/novel/1/1"}, "본문")
+        chapter_id = (await self.client.get("/api/books/book-1/chapters")).json()[0]["id"]
+
+        cross = await self.client.delete("/api/books/book-1", headers={"Origin": "https://other.example"})
+        self.assertEqual(cross.status_code, 403)
+
+        async with service.collection_lock:
+            self.assertEqual((await self.client.delete("/api/books")).status_code, 409)
+            self.assertEqual((await self.client.delete("/api/books/book-1")).status_code, 409)
+            self.assertEqual((await self.client.delete(f"/api/chapters/{chapter_id}")).status_code, 409)
+
+    async def test_verification_popup_lifecycle_and_locks(self):
+        service.save_job({
+            "id": "verify-job",
+            "status": "failed",
+            "url": "https://example.com/novel/10",
+            "title": "테스트 작품",
+            "selectors": scraper.DEFAULTS,
+            "items": [
+                {"number": 1, "title": "1화", "url": "https://example.com/novel/10/1", "status": "saved"},
+                {"number": 2, "title": "2화", "url": "https://example.com/novel/10/2", "status": "failed", "error": "퍼즐"},
+            ],
+        })
+        seen = {}
+
+        async def fake_verify(url, *, profile_dir=None, started=None, close_event=None):
+            seen["url"] = url
+            seen["profile_dir"] = profile_dir
+            started.set_result("chrome")
+            await close_event.wait()
+
+        with patch.object(scraper, "run_verification_browser", fake_verify):
+            res = await self.client.post("/api/jobs/verify-job/verify", json={})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["active"])
+            self.assertEqual(res.json()["chapter_number"], 2)
+            self.assertEqual(res.json()["channel"], "chrome")
+            self.assertEqual(seen["url"], "https://example.com/novel/10/2")
+            self.assertEqual(seen["profile_dir"], service.DATA / "browser-profiles")
+
+            # While verification window is open, duplicate open & job start are rejected
+            self.assertEqual((await self.client.post("/api/jobs/verify-job/verify", json={})).status_code, 409)
+            self.assertEqual((await self.client.post("/api/jobs", json={"snapshot_id": "test"})).status_code, 409)
+
+            status = (await self.client.get("/api/verify/status")).json()
+            self.assertTrue(status["active"])
+
+            closed = await self.client.post("/api/verify/close", json={})
+            self.assertEqual(closed.status_code, 200, closed.text)
+            self.assertFalse(closed.json()["active"])
+            self.assertFalse((await self.client.get("/api/verify/status")).json()["active"])
+
+    async def test_browser_candidates_prefer_installed_chrome_then_edge_then_bundled(self):
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("NEWT_BROWSER_CHANNEL", None)
+            self.assertEqual(scraper.browser_candidates(), ["chrome", "msedge", None])
+        with patch.dict("os.environ", {"NEWT_BROWSER_CHANNEL": "msedge"}):
+            self.assertEqual(scraper.browser_candidates(), ["msedge"])
+        with patch.dict("os.environ", {"NEWT_BROWSER_CHANNEL": "chromium"}):
+            self.assertEqual(scraper.browser_candidates(), [None])
+
+
+def long_body(prefix):
+    return prefix + "\n\n" + "정상적으로 수집된 소설 본문 문장입니다. " * 6
 
 
 def find_bodies():

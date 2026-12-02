@@ -4,23 +4,15 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - '*.py'
-      - 'requirements*.txt'
-      - 'static/**'
-      - 'packaging/**'
-      - 'scripts/**'
-      - 'seed/**'
-      - 'tests/**'
-      - 'docs/windows*'
-      - '.github/workflows/windows-build.yml'
+    tags:
+      - 'v*'
 
 permissions:
   contents: read
 
 concurrency:
   group: windows-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -54,3 +46,45 @@ jobs:
           path: dist/juutoki/
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download tested executable and create portable ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "${{ github.run_id }}" --name juutoki-windows-x64 --dir package/juutoki
+          python3 - <<'PY'
+          import shutil
+          from pathlib import Path
+          root = Path('package/juutoki')
+          assert (root / 'juutoki.exe').is_file(), 'Missing executable'
+          assert (root / '_internal').is_dir(), 'Missing bundled dependencies'
+          Path('release').mkdir(exist_ok=True)
+          shutil.make_archive('release/juutoki-windows-x64', 'zip', 'package', 'juutoki')
+          PY
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release/juutoki-windows-x64.zip --clobber
+            gh release edit "$RELEASE_TAG" --title "juutoki Windows $RELEASE_TAG" --notes-file docs/releases/windows.md --latest
+          else
+            gh release create "$RELEASE_TAG" release/juutoki-windows-x64.zip \
+              --target "$GITHUB_SHA" --title "juutoki Windows $RELEASE_TAG" \
+              --notes-file docs/releases/windows.md --draft
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          fi

@@ -1,9 +1,13 @@
 """Public page discovery and rendered-text extraction. No content API decoding."""
 import asyncio
 import ipaddress
+import os
 import re
+import shutil
 import socket
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -11,6 +15,8 @@ from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
+
+import runtime_paths
 
 
 DEFAULTS = {
@@ -165,8 +171,32 @@ class SiteAccessError(ValueError):
         self.requires_verification = requires_verification
 
 
-ACCESS_MESSAGES = ("일일 조회 인증", "보안 검증에 실패", "광고 검증 후", "로그인이 필요", "로그인 후",
-                   "접근 권한", "인증이 필요", "captcha", "too many requests", "access denied")
+class ShortContentError(ValueError):
+    """Raised when extracted chapter text is too short to be real content."""
+
+    def __init__(self, message, *, chars=0, preview=""):
+        super().__init__(message)
+        self.chars = chars
+        self.preview = preview
+
+
+MIN_CHAPTER_CHARS = 100
+CAPTCHA_MARKERS = (
+    "계속 읽으려면 아래 퍼즐을 풀어주세요",
+    "퍼즐을 풀어주세요",
+    "자동 입력 방지",
+    "로봇이 아닙니다",
+    "사람인지 확인",
+    "verify you are human",
+    "complete the captcha",
+    "complete the puzzle",
+    "solve the puzzle",
+    "captcha_required",
+)
+ACCESS_MESSAGES = (
+    "일일 조회 인증", "보안 검증에 실패", "광고 검증 후", "로그인이 필요", "로그인 후",
+    "접근 권한", "인증이 필요", "captcha", "too many requests", "access denied",
+) + CAPTCHA_MARKERS
 
 
 def access_message(text):
@@ -174,29 +204,186 @@ def access_message(text):
     return len(text) < 500 and any(term in text.lower() for term in ACCESS_MESSAGES)
 
 
-@asynccontextmanager
-async def reader():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(locale="ko-KR", viewport={"width": 1280, "height": 900})
-        cache = set()
+def captcha_on_page(text):
+    lower = text.lower()
+    return any(marker in lower for marker in CAPTCHA_MARKERS)
 
-        async def guard(route):
-            try:
-                await validate_public(route.request.url, cache)
-            except Exception:
-                await route.abort()
-                return
+
+BROWSER_LABELS = {
+    "chrome": "Chrome (설치된 브라우저)",
+    "msedge": "Edge (설치된 브라우저)",
+    "chromium": "내장 Chromium",
+}
+_resolved_channel = None
+_resolved_override = None
+
+
+def default_profile_dir():
+    return runtime_paths.data_dir() / "browser-profiles"
+
+
+def browser_candidates():
+    override = os.environ.get("NEWT_BROWSER_CHANNEL", "").strip().lower()
+    if override in ("chrome", "msedge"):
+        return [override]
+    if override == "chromium":
+        return [None]
+    return ["chrome", "msedge", None]
+
+
+def _has_system_channel(channel):
+    if sys.platform == "win32":
+        roots = [
+            Path(p) for p in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA"))
+            if p
+        ]
+        suffix = Path("Google/Chrome/Application/chrome.exe") if channel == "chrome" else Path("Microsoft/Edge/Application/msedge.exe")
+        return any((root / suffix).is_file() for root in roots)
+    if sys.platform == "darwin":
+        app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" if channel == "chrome" else "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+        return Path(app).is_file()
+    names = ("google-chrome", "google-chrome-stable") if channel == "chrome" else ("microsoft-edge", "microsoft-edge-stable")
+    return any(shutil.which(name) for name in names)
+
+
+def detect_browser_info():
+    global _resolved_channel, _resolved_override
+    override = os.environ.get("NEWT_BROWSER_CHANNEL", "").strip().lower()
+    if _resolved_channel is not None and _resolved_override == override:
+        key = _resolved_channel
+    else:
+        key = "chromium"
+        for candidate in browser_candidates():
+            if candidate is None:
+                key = "chromium"
+                break
+            if _has_system_channel(candidate):
+                key = candidate
+                break
+    return {"channel": key, "label": BROWSER_LABELS.get(key, key)}
+
+
+async def _launch_context(playwright, *, profile_dir, headless):
+    global _resolved_channel, _resolved_override
+    override = os.environ.get("NEWT_BROWSER_CHANNEL", "").strip().lower()
+    candidates = browser_candidates()
+    if _resolved_override == override and _resolved_channel is not None:
+        preferred = None if _resolved_channel == "chromium" else _resolved_channel
+        if preferred in candidates:
+            candidates = [preferred] + [c for c in candidates if c != preferred]
+    last_error = None
+    for channel in candidates:
+        channel_key = channel or "chromium"
+        launch_kwargs = {"headless": headless}
+        if channel:
+            launch_kwargs["channel"] = channel
+        try:
+            if profile_dir is None:
+                browser = await playwright.chromium.launch(**launch_kwargs)
+                ctx_kwargs = {"locale": "ko-KR"}
+                if headless:
+                    ctx_kwargs["viewport"] = {"width": 1280, "height": 900}
+                else:
+                    ctx_kwargs["no_viewport"] = True
+                context = await browser.new_context(**ctx_kwargs)
+            else:
+                user_data = Path(profile_dir) / channel_key
+                user_data.mkdir(parents=True, exist_ok=True)
+                ctx_kwargs = {"locale": "ko-KR", **launch_kwargs}
+                if headless:
+                    ctx_kwargs["viewport"] = {"width": 1280, "height": 900}
+                else:
+                    ctx_kwargs["no_viewport"] = True
+                browser = None
+                context = await playwright.chromium.launch_persistent_context(str(user_data), **ctx_kwargs)
+            _resolved_channel = channel_key
+            _resolved_override = override
+            return browser, context, channel_key
+        except BrowserError as exc:
+            last_error = exc
+    detail = f" ({str(last_error)[:200]})" if last_error else ""
+    raise RuntimeError("사용 가능한 브라우저(Chrome, Edge 또는 내장 Chromium)를 실행하지 못했습니다." + detail) from last_error
+
+
+async def _attach_public_guard(context):
+    cache = set()
+
+    async def guard(route):
+        req_url = route.request.url
+        if req_url.startswith(("data:", "blob:")):
             await route.continue_()
+            return
+        try:
+            await validate_public(req_url, cache)
+        except Exception:
+            await route.abort()
+            return
+        await route.continue_()
 
-        await context.route("**/*", guard)
-        page = await context.new_page()
+    await context.route("**/*", guard)
+
+
+@asynccontextmanager
+async def reader(profile_dir=None, *, headless=True, ephemeral=False):
+    target_profile = None if ephemeral else (Path(profile_dir) if profile_dir is not None else default_profile_dir())
+    async with async_playwright() as p:
+        browser, context, _ = await _launch_context(p, profile_dir=target_profile, headless=headless)
+        await _attach_public_guard(context)
+        page = context.pages[0] if context.pages else await context.new_page()
         page.set_default_timeout(15_000)
         try:
             yield page
         finally:
-            await context.close()
-            await browser.close()
+            try:
+                await context.close()
+            except BrowserError:
+                pass
+            if browser is not None:
+                try:
+                    await browser.close()
+                except BrowserError:
+                    pass
+
+
+async def run_verification_browser(url, *, profile_dir=None, started=None, close_event=None):
+    """Open a visible browser sharing the persistent profile so the user can verify manually."""
+    close_event = close_event or asyncio.Event()
+    try:
+        url = await validate_public(url)
+        target_profile = Path(profile_dir) if profile_dir is not None else default_profile_dir()
+        async with async_playwright() as p:
+            browser, context, channel_key = await _launch_context(p, profile_dir=target_profile, headless=False)
+            await _attach_public_guard(context)
+            page = context.pages[0] if context.pages else await context.new_page()
+            context.on("close", lambda *_: close_event.set())
+
+            def on_page_close(*_):
+                if not context.pages:
+                    close_event.set()
+
+            page.on("close", on_page_close)
+            try:
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                except (BrowserTimeout, BrowserError):
+                    pass
+                if started and not started.done():
+                    started.set_result(channel_key)
+                await close_event.wait()
+            finally:
+                try:
+                    await context.close()
+                except BrowserError:
+                    pass
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except BrowserError:
+                        pass
+    except Exception as exc:
+        if started and not started.done():
+            started.set_exception(exc)
+        raise
 
 
 async def extract(page, chapter, selector):
@@ -242,7 +429,7 @@ async def extract(page, chapter, selector):
                 if status and status >= 400:
                     raise ValueError(f"회차 페이지 응답 오류(HTTP {status}).")
                 return await read_rendered(page, selector, status, responses, script_errors)
-            except SiteAccessError:
+            except (SiteAccessError, ShortContentError):
                 raise
             except (ValueError, BrowserTimeout):
                 if attempt:
@@ -305,20 +492,34 @@ async def read_closed_shadow(page, selector):
                 pass
 
 
-async def read_rendered(page, selector, status, responses, script_errors):
+async def read_rendered(page, selector, status, responses, script_errors, *, min_chars=MIN_CHAPTER_CHARS):
     candidates = page.locator(selector)
     # Wait for a stable body so a partial asynchronous render is not saved.
     last, stable, last_seen = "", 0, ""
+    short_last, short_stable = "", 0
     for attempt in range(60):
         for item in await candidates.all():
             if not await item.is_visible():
                 continue
             text = clean_text(await item.evaluate(READ_TEXT))
-            last_seen = text
+            if text:
+                last_seen = text
             if access_message(text):
-                raise SiteAccessError("사이트 안내: " + text, requires_verification=True)
+                raise SiteAccessError("사이트 안내(봇 체크/인증): " + text, requires_verification=True)
             if not text or loading_message(text):
                 continue
+            if len(text) <= min_chars:
+                if text == short_last:
+                    short_stable += 1
+                else:
+                    short_last, short_stable = text, 0
+                if short_stable >= 10:
+                    raise ShortContentError(
+                        f"수집된 본문이 너무 짧아 중단했습니다({len(text)}자, {min_chars}자 이하). 표시 내용: {text[:200]}",
+                        chars=len(text), preview=text[:200],
+                    )
+                break
+            short_last, short_stable = "", 0
             if text == last:
                 stable += 1
             else:
@@ -329,15 +530,27 @@ async def read_rendered(page, selector, status, responses, script_errors):
         if attempt % 5 == 4:
             text = clean_text(await read_closed_shadow(page, selector))
             if access_message(text):
-                raise SiteAccessError("사이트 안내: " + text, requires_verification=True)
+                raise SiteAccessError("사이트 안내(봇 체크/인증): " + text, requires_verification=True)
             if text and not loading_message(text):
                 last_seen = text
-                if text == last:
-                    stable += 1
+                if len(text) <= min_chars:
+                    if text == short_last:
+                        short_stable += 1
+                    else:
+                        short_last, short_stable = text, 0
+                    if short_stable >= 2:
+                        raise ShortContentError(
+                            f"수집된 본문이 너무 짧아 중단했습니다({len(text)}자, {min_chars}자 이하). 표시 내용: {text[:200]}",
+                            chars=len(text), preview=text[:200],
+                        )
                 else:
-                    last, stable = text, 0
-                if stable >= 2:
-                    return text
+                    short_last, short_stable = "", 0
+                    if text == last:
+                        stable += 1
+                    else:
+                        last, stable = text, 0
+                    if stable >= 2:
+                        return text
         await asyncio.sleep(0.5)
     # An HTTP 200 shell can hide a failed content request. Report the real
     # response instead of describing every failure as an empty chapter.
@@ -354,10 +567,17 @@ async def read_rendered(page, selector, status, responses, script_errors):
             raise SiteAccessError(f"사이트 응답 HTTP {response.status} ({path}{': ' + code if code else ''}). 원본 페이지의 인증·접근 제한을 확인하세요.",
                                   status_code=response.status, requires_verification=True)
     elements = await candidates.all()
-    if not elements:
-        visible_page = clean_text(await page.locator("body").inner_text(timeout=3000))[:500]
-        if access_message(visible_page):
-            raise SiteAccessError("사이트 안내: " + visible_page, requires_verification=True)
+    try:
+        visible_page = clean_text(await page.locator("body").inner_text(timeout=3000))
+    except Exception:
+        visible_page = ""
+    if visible_page and (captcha_on_page(visible_page) or (not elements and access_message(visible_page[:500]))):
+        raise SiteAccessError("사이트 안내(봇 체크/인증): " + visible_page[:300], requires_verification=True)
+    if last_seen and not loading_message(last_seen) and len(last_seen) <= min_chars:
+        raise ShortContentError(
+            f"수집된 본문이 너무 짧아 중단했습니다({len(last_seen)}자, {min_chars}자 이하). 표시 내용: {last_seen[:200]}",
+            chars=len(last_seen), preview=last_seen[:200],
+        )
     reason = f"본문 로딩 시간 초과(페이지 HTTP {status}, 본문 요소 {len(elements)}개)."
     reason += " 페이지: " + (await page.title() or "제목 없음")[:100]
     if last_seen and len(last_seen) < 500:

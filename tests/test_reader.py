@@ -67,7 +67,7 @@ class BrowserPage:
 
 class ReaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_dialogue_about_waiting_is_not_a_loading_banner(self):
-        for text in ('“잠시만 기다려.”\n\n그는 시장으로 걸어갔다.',
+        for text in ('“잠시만 기다려.”\n\n그는 시장으로 걸어갔다.\n\n' + '상인들이 분주하게 물건을 옮기고 있었다. ' * 4,
                      '9장 시장\n\n“잠시만 기다려.”\n\n' + '사람들이 거리를 오갔다.\n\n' * 40):
             text = text.strip()
             with self.subTest(chars=len(text)):
@@ -86,7 +86,8 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_closed_shadow_body_replaces_loading_placeholder(self):
         page = BrowserPage(["본문 불러오는 중..."])
-        visible_body = "화면에 표시된 첫 문단\n\n화면에 표시된 둘째 문단"
+        visible_body = "화면에 표시된 첫 문단입니다.\n\n" + "화면에 표시된 정상적인 본문 내용입니다. " * 6
+        visible_body = visible_body.strip()
         with patch.object(scraper, "read_closed_shadow", AsyncMock(return_value=visible_body), create=True) as rendered, \
                 patch.object(scraper, "validate_public", AsyncMock()), \
                 patch.object(scraper.asyncio, "sleep", AsyncMock()):
@@ -100,12 +101,33 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
             return await scraper.extract(page, {"url": page.url}, "article")
 
     async def test_security_failure_message_is_never_returned_as_a_chapter(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(scraper.SiteAccessError) as error:
             await self.read(BrowserPage(["본문 보안 검증에 실패했습니다."]))
+        self.assertTrue(error.exception.requires_verification)
 
     async def test_daily_verification_message_is_never_returned_as_a_chapter(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(scraper.SiteAccessError) as error:
             await self.read(BrowserPage(["일일 조회 인증이 필요합니다. 일반 소설 뷰어에서 인증 후 다시 열어주세요."]))
+        self.assertTrue(error.exception.requires_verification)
+
+    async def test_puzzle_captcha_message_is_detected_immediately(self):
+        page = BrowserPage(["계속 읽으려면 아래 퍼즐을 풀어주세요."])
+        with self.assertRaises(scraper.SiteAccessError) as error:
+            await self.read(page)
+        self.assertTrue(error.exception.requires_verification)
+        self.assertEqual(page.navigations, 1)
+
+    async def test_short_text_at_or_under_100_chars_raises_short_content_error(self):
+        for length in (15, 100):
+            page = BrowserPage(["가" * length])
+            with self.subTest(length=length), self.assertRaises(scraper.ShortContentError) as error:
+                await self.read(page)
+            self.assertEqual(error.exception.chars, length)
+            self.assertEqual(page.navigations, 1)
+
+    async def test_text_over_100_chars_is_accepted(self):
+        body = "가" * 101
+        self.assertEqual(await self.read(BrowserPage([body])), body)
 
     async def test_http_rate_limit_is_reported_and_does_not_restart_session(self):
         page = BrowserPage(["본문처럼 보이는 오류 페이지"], status=429)
@@ -141,7 +163,8 @@ class ReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(error.exception.requires_verification)
 
     async def test_transient_missing_body_recovers_with_same_page_reload(self):
-        text = "정상적인 첫 문단입니다.\n\n정상적인 둘째 문단입니다."
+        text = "정상적인 첫 문단입니다.\n\n" + "정상적인 본문 문장이 이어집니다. " * 6
+        text = text.strip()
         page = BrowserPage([None, text])
         self.assertEqual(await self.read(page), text)
 
